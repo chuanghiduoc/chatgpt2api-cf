@@ -1257,7 +1257,7 @@ async function retryToolTurn(
         messageContent,
         attachmentMimeTypes: mimeTypes,
       });
-      const conduitToken = await client.prepare(device.id, device.sentinelToken!, anonBody, signal);
+      const conduitToken = await prepareConduitToken(client, device, anonBody, signal);
       const resp = await client.conversation(device.id, device.sentinelToken!, conduitToken, anonBody, signal);
       const attempt = await aggregateNonStreamWithSignals(resp, model, req);
       if (attempt.modelDegraded) {
@@ -1291,6 +1291,34 @@ async function retryToolTurn(
 /**
  * Creates and configures the Hono application for chatgpt2api-cf.
  */
+/**
+ * Same-device tries for one prepare when the upstream answers
+ * {"status":"ok","conduit_token":null}. For a valid model this answer is
+ * random (measured ~40% of calls, independent of device and sentinel), and a
+ * new prepare on the same device usually returns a token. For an unknown
+ * model every call returns it, so the retries stay bounded.
+ */
+const PREPARE_EMPTY_TOKEN_TRIES = 4;
+const EMPTY_OK_CONDUIT_TOKEN = /empty conduit_token \(status="ok"\)/;
+
+async function prepareConduitToken(
+  client: UpstreamClient,
+  device: { id: string; sentinelToken?: string },
+  anonBody: unknown,
+  signal?: AbortSignal
+): Promise<string> {
+  for (let tryIndex = 1; ; tryIndex++) {
+    try {
+      return await client.prepare(device.id, device.sentinelToken!, anonBody, signal);
+    } catch (err: unknown) {
+      const isEmptyOkToken = err instanceof Error && EMPTY_OK_CONDUIT_TOKEN.test(err.message);
+      if (!isEmptyOkToken || tryIndex >= PREPARE_EMPTY_TOKEN_TRIES || signal?.aborted) {
+        throw err;
+      }
+    }
+  }
+}
+
 export function createApp(options?: AppOptions) {
   const app = new Hono<{ Bindings: Env }>();
   const commitDeadlineMs = options?.nonStreamCommitDeadlineMs ?? NONSTREAM_COMMIT_DEADLINE_MS;
@@ -1887,12 +1915,7 @@ export function createApp(options?: AppOptions) {
             (m) => m?.author?.role === 'system' && m?.content?.parts?.[0] === SEARCH_SYSTEM_PROMPT
           );
 
-        const conduitToken = await client.prepare(
-          device.id,
-          device.sentinelToken!,
-          anonBody,
-          signal
-        );
+        const conduitToken = await prepareConduitToken(client, device, anonBody, signal);
         upstreamResp = await client.conversation(
           device.id,
           device.sentinelToken!,
@@ -1935,7 +1958,7 @@ export function createApp(options?: AppOptions) {
         // report "model does not exist" when every attempt has failed. A
         // non-ok status ("error") is a genuine upstream failure and still
         // surfaces as 500 immediately.
-        if (/empty conduit_token \(status="ok"\)/.test(msg)) {
+        if (EMPTY_OK_CONDUIT_TOKEN.test(msg)) {
           err = new StatusError('prepare', 400, msg);
           Object.assign(err, { model });
           lastError = err;

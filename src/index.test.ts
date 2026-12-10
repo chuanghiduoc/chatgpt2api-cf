@@ -258,10 +258,11 @@ describe('Hono Application (src/index.ts)', () => {
       expect(data.error.param).toBe('model');
     });
 
-    it('retries a transient empty conduit_token on another device and answers 200', async () => {
-      // Guards issue #75: a concurrent request sharing a pooled device can get
-      // an empty conduit_token for a valid model. The first attempt must rotate
-      // to the next device within MAX_ATTEMPTS instead of fabricating 400.
+    it('retries a transient empty conduit_token on the same device and answers 200', async () => {
+      // The anonymous upstream answers prepare with {"status":"ok",
+      // "conduit_token":null} for a valid model at random (measured ~40% of
+      // calls). A second prepare on the same device usually succeeds, so the
+      // gateway retries there before it spends a device attempt.
       let calls = 0;
       mockClient.prepareHandler = async () => {
         calls += 1;
@@ -275,12 +276,31 @@ describe('Hono Application (src/index.ts)', () => {
       );
       expect(res.status).toBe(200);
       expect(mockClient.prepareCalls).toHaveLength(2);
-      expect(mockClient.prepareCalls[0].deviceId).not.toBe(mockClient.prepareCalls[1].deviceId);
+      expect(mockClient.prepareCalls[0].deviceId).toBe(mockClient.prepareCalls[1].deviceId);
+    });
+
+    it('rotates to another device after the same-device prepare retries are spent', async () => {
+      let calls = 0;
+      mockClient.prepareHandler = async () => {
+        calls += 1;
+        if (calls <= 4) {
+          throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
+        }
+        return 'conduit-token-rotated';
+      };
+      const res = await postChat(
+        JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] })
+      );
+      expect(res.status).toBe(200);
+      expect(mockClient.prepareCalls).toHaveLength(5);
+      expect(mockClient.prepareCalls[3].deviceId).toBe(mockClient.prepareCalls[0].deviceId);
+      expect(mockClient.prepareCalls[4].deviceId).not.toBe(mockClient.prepareCalls[0].deviceId);
     });
 
     it('returns 400 only after every attempt reports an empty conduit_token', async () => {
-      // A genuinely unusable model fails on every device; all MAX_ATTEMPTS
-      // (3) must be spent before the 400 "model does not exist" is emitted.
+      // A genuinely unusable model fails on every call; all MAX_ATTEMPTS (3)
+      // devices x 4 same-device prepare tries must be spent before the 400
+      // "model does not exist" is emitted.
       mockClient.prepareHandler = async () => {
         throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
       };
@@ -288,7 +308,7 @@ describe('Hono Application (src/index.ts)', () => {
         JSON.stringify({ model: 'no-such-model-xyz', messages: [{ role: 'user', content: 'hi' }] })
       );
       expect(res.status).toBe(400);
-      expect(mockClient.prepareCalls).toHaveLength(3);
+      expect(mockClient.prepareCalls).toHaveLength(12);
     });
 
     it('keeps 500 for an empty conduit_token with a non-ok upstream status', async () => {
