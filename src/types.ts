@@ -35,7 +35,20 @@ export interface ChatCompletionRequest {
     include_usage?: boolean;
   };
   temperature?: number;
+  /**
+   * Completion-token cap. Enforced by the gateway (upstream has no knob): the
+   * reply is cut at roughly this many tokens and finish_reason becomes
+   * "length". `max_completion_tokens` wins when both are present.
+   */
   max_tokens?: number;
+  /** OpenAI's newer spelling of `max_tokens`; takes precedence when present. */
+  max_completion_tokens?: number;
+  /**
+   * Stop sequence(s): the reply is cut before the earliest occurrence, and the
+   * sequence itself is never written to the client. A stop that only completes
+   * in a later upstream snapshot is withheld until it is decidable.
+   */
+  stop?: string | string[];
   /**
    * Web-search toggle. Default true (search ON). Set to false to disable
    * upstream web search for this request (forceUseSearch=false).
@@ -100,6 +113,56 @@ export interface ChatCompletionRequest {
     | 'none'
     | 'required'
     | { type: 'function'; function: { name: string } };
+  /**
+   * OpenAI `parallel_tool_calls`. Default true. Set to `false` when the
+   * caller executes exactly one tool call per turn: the gateway asks the
+   * model for one call and truncates any extra calls it returns anyway, so
+   * the client never receives work it cannot run.
+   */
+  parallel_tool_calls?: boolean;
+  /**
+   * OpenAI `n`. Decoded as `unknown` upstream of the validator: only `1`
+   * (and omission) is honourable, because the anonymous upstream is a single
+   * conversation and therefore produces exactly one reply. Anything else is
+   * rejected with 400 instead of silently returning one choice.
+   */
+  n?: number;
+  /**
+   * OpenAI `response_format`. Only the default `{"type":"text"}` is
+   * honourable: the anonymous upstream has no JSON mode, so a `json_object`
+   * or `json_schema` request answered with plain prose fails the client's own
+   * `JSON.parse`. Rejected with 400 instead of silently ignored.
+   */
+  response_format?:
+    | { type: 'text' }
+    | { type: 'json_object' }
+    | {
+        type: 'json_schema';
+        json_schema?: {
+          name?: string;
+          description?: string;
+          strict?: boolean;
+          schema?: Record<string, unknown>;
+        };
+      };
+  /**
+   * OpenAI `logprobs` / `top_logprobs`. The upstream SSE carries no
+   * token-level probabilities, so a `logprobs` request is rejected with 400
+   * rather than answered without the field the caller asked for.
+   */
+  logprobs?: boolean;
+  /** Companion of `logprobs`; rejected when sent without it. */
+  top_logprobs?: number;
+  /**
+   * OpenAI `modalities`. Text only: the upstream produces no audio, so a list
+   * containing `"audio"` is rejected instead of answered without the field.
+   */
+  modalities?: Array<'text' | 'audio'>;
+  /**
+   * OpenAI `audio` output config (`voice` / `format`). Meaningless without
+   * audio output, which this gateway cannot produce; any presence is rejected.
+   */
+  audio?: { voice?: string; format?: string };
 }
 
 export interface ChatCompletionChoice {
@@ -184,6 +247,8 @@ export interface DeviceIdentity {
   cooldownUntil?: number; // Unix timestamp in milliseconds
   failureCount?: number;
   lastUsedAt?: number; // Unix timestamp in milliseconds for round-robin rotation
+  /** Number of upstream requests served by this device; rotated out once limit is reached. */
+  useCount?: number;
 }
 
 export interface DevicePoolState {
@@ -196,4 +261,6 @@ export interface Env {
   API_KEYS?: string; // Comma separated allowed api keys (empty = public)
   ADMIN_KEY?: string; // Admin key for /admin/* endpoints
   DEVICE_POOL_SIZE?: string; // Default "3"
+  /** Max requests a single device serves before automatic eviction & replacement. Default "10". */
+  DEVICE_MAX_USES?: string;
 }

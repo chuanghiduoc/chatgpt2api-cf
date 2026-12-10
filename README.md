@@ -36,6 +36,7 @@
   - Cleans PUA Unicode markers (`\ue200` ~ `\ue201`) and ASCII citation tags (`turn0news...`).
   - Converts search citations into inline Markdown links (`[Attribution](URL)`).
   - Withholds partial citation markers split across SSE frame boundaries.
+  - Keeps the display name inside an `entity` annotation (`entity["type","Name",…]`) instead of deleting that word.
 - **🛑 Client Abort & Stream Cancellation**: Full `AbortSignal` propagation. If a client disconnects or clicks "Stop Generating", upstream fetching and reading are canceled immediately, saving CPU and quota.
 - **🌏 Accurate Token Estimation**: CJK-aware token estimator (~1.5 tokens/char for Chinese/Japanese/Korean) and chars/4 for ASCII.
 - **🔑 Dual Authentication Support**: Compatible with standard `Authorization: Bearer <key>` and `x-api-key: <key>`.
@@ -43,7 +44,7 @@
 - **📋 Live Model Catalog**: `GET /v1/models` proxies the real anonymous catalog from upstream (`GET backend-anon/models`): `gpt-5-5`, `gpt-5-6`, `gpt-5-3-mini`, `gpt-5-5-mini`, `gpt-5-6-mini`, `auto`. Cached 1h in KV; falls back to `["auto"]` if upstream is unreachable. **No name mapping** — the slug you request is passed through verbatim, so you can select `gpt-5-6` or a cheaper mini yourself.
 - **🔎 Web Search ON by Default**: Requests are sent with `forceUseSearch: true`; citations auto-format as Markdown links. Per-request opt-out: `"search": false`.
 - **🖼 Anonymous Image Understanding**: OpenAI `image_url` / `input_image` parts (data URLs or http(s) URLs) are transparently re-uploaded to the upstream anonymous file pipeline and attached as `image_asset_pointer` parts — no login required. Multi-image and streaming supported.
-- **🛠 OpenAI Tool Calling (function calling)**: pass standard `tools` definitions; the gateway compiles them into the upstream protocol, parses model tool-call replies, and returns assistant `tool_calls` with `finish_reason: "tool_calls"` (streaming deltas included). Feed results back as `role: "tool"` messages for the next turn.
+- **🛠 OpenAI Tool Calling (function calling)**: pass standard `tools` definitions; the gateway compiles them into the upstream protocol, parses model tool-call replies, and returns assistant `tool_calls` with `finish_reason: "tool_calls"` (streaming deltas included). Feed results back as `role: "tool"` messages for the next turn. A tool result is authoritative: web search is disabled for a turn whose last message is a `role: "tool"` result (even when that final synthesis turn omits `tools`), and if the model runs its own search anyway the turn is retried — unless the request set `"search": true`.
 - **📍 Configurable Placement / Egress Region**: `wrangler.jsonc` ships with `"placement": { "region": "aws:us-west-2" }` so the Worker executes in the US regardless of where the client connects from (fixes regional 403 blocks, e.g. requests received at HK edge).
 
 ---
@@ -220,6 +221,10 @@ Notes on the SSE stream (usage is delivered exactly as the OpenAI spec prescribe
 - Without `stream_options.include_usage`, no chunk carries `usage` at all.
 - Token counts are approximate (CJK-aware chars/4 heuristic), floored at 1 for any non-empty text.
 - During long upstream waits the gateway emits SSE `: ping` comment lines to keep the connection alive.
+- `stream`, `stream_options.include_usage` and `search` must be **real booleans**. A non-boolean value
+  (`"false"`, `0`, `{}`, …) returns `400 invalid_request_error` naming the field, instead of being read
+  as truthiness — which used to answer `"stream": "false"` with an SSE stream and emit usage for
+  `include_usage: "false"`. `null` counts as absent and keeps the default.
 
 #### Non-Streaming (`stream: false`):
 
@@ -310,6 +315,11 @@ Notes:
 - Multiple images per request are supported (attached in order).
 - Uploads use the per-device anonymous quota (~10/day per pooled device); the device pool rotates automatically on 429.
 - Image URLs are fetched by the Worker — private/intranet URLs are not reachable.
+- An image URL the Worker cannot retrieve is the caller's fault, so the whole request returns
+  HTTP 400 `invalid_request_error` with a message naming the URL and the reason
+  (`Failed to fetch image <url>: HTTP 404`, `... : Network connection lost.`, `... did not return an image`).
+  This is never a 500: DNS failures and refused connections used to surface as `api_error`, which clients
+  retry as a gateway fault. The rejection happens before any upstream work, so no device quota is spent.
 
 ### 4. Tool Calling (Function Calling)
 
@@ -357,16 +367,59 @@ print(response.choices[0].message.content)  # "John Hartman works on the 7th flo
 
 Streaming emits `delta.tool_calls` frames and `finish_reason: "tool_calls"`.
 
+An assistant turn may carry text and `tool_calls` at once ("Handing this to the tool. …" plus the
+call), as OpenAI allows. That text is replayed to the upstream verbatim alongside the call, because
+it is history the model must still see: sending only the call payload made the model deny its own
+prior words on later turns (it answered "NONE" to "which codeword did you give me?" for a codeword
+it had just written), with HTTP 200 hiding the loss.
+
+The deprecated `functions` / `function_call` pair is **not** supported: the gateway compiles only
+`tools` into the upstream protocol, so a request carrying a non-empty `functions` list (with
+`function_call` absent, `"auto"`, or naming a function) is rejected with
+`400 invalid_request_error` (`param: "functions"`, `code: "unsupported_parameter"`) instead of being
+answered as plain prose with `finish_reason: "stop"`. Use `tools` / `tool_choice`. Two shapes stay
+accepted because neither asks for a call: an absent/empty `functions` list, and
+`function_call: "none"` (which already means "answer as a plain chat"). A `function_call` sent
+without any `functions` is a payload error (`param: "function_call"`).
+
+A plain JSON answer is content, not a tool call: when a request carries `tools` but the model
+replies with an ordinary JSON document (leading `{`, no `tool_calls`), the stream ends by
+flushing that held text as a `delta.content` frame. Tool-call detection withholds text only
+while it could still resolve into the tool-call convention; the turn-end drain guarantees a
+reply is never swallowed by that buffer.
+
+A tool call wrapped in a code fence is recognized in both modes, whether the fence is ` ```json `
+or a bare ` ``` ` (no language tag). A fence with any other tag (` ```python `, ` ```js `, …) is
+ordinary content and streams without being held. This keeps the streaming detector in lockstep
+with the non-stream parser, which has always accepted both fence forms.
+
 `tool_choice` handling:
 
 - `"none"` disables tool-calling entirely (no tool protocol is compiled into the request).
-- `"auto"` (the default) lets the model decide; a plain-text answer is returned as-is.
+- `"auto"` (the default) lets the model decide; a plain-text answer is returned as-is. A reply with
+  neither text nor a tool call is a violation and is retried on fresh devices like the mandatory
+  cases below — upstream closes the turn empty when its own web search comes back with no results.
 - `"required"` demands a tool call. The anonymous upstream has no native tool-choice knob, so the
   gateway compiles stronger mandatory protocol wording **and enforces it**: a tool-less reply is
   retried on fresh devices (bounded) and the first compliant result wins. If every attempt still
   violates it, the last reply is returned rather than an error.
 - `{"type": "function", "function": {"name": "X"}}` is the same, plus the reply must call **that**
   tool — calling a different tool counts as a violation and is retried.
+- `tool_choice` is validated against `tools` **before** any upstream call. A name that is not
+  declared, `"required"` with no tools, or a malformed value is rejected with
+  `400 invalid_request_error` (`param: "tool_choice"`). An unsatisfiable mandate would otherwise be
+  compiled into an impossible instruction, judged a violation on every reply, and burn four
+  upstream retries before degrading to a plain-text `200`.
+
+`parallel_tool_calls` handling (default `true`):
+
+- `true` or absent: every parsed call is returned, as before.
+- `false`: the caller can execute exactly one call per turn, so the protocol asks the model for a
+  single call and the gateway keeps only one from whatever comes back — the call named by a named
+  `tool_choice` when there is one, otherwise the first. Streaming emits one `delta.tool_calls` frame
+  with `index: 0`; non-streaming returns a one-entry `tool_calls` array. Both keep
+  `finish_reason: "tool_calls"`.
+- Non-boolean values are rejected with HTTP 400 `invalid_request_error` (`param: "parallel_tool_calls"`).
 
 ### 5. Third-Party Clients (NextChat, Chatbox, Cursor, etc.)
 
@@ -381,11 +434,54 @@ An orphan `role: "tool"` message whose `tool_call_id` does not match any precedi
 being answered with a 200 chat reply — a silently accepted orphan would feed the tool payload to
 the model as user intent and hide the client bug.
 
+The mirror case is rejected too: an assistant `tool_calls[].id` that no `role: "tool"` message
+answers before the history continues (another assistant/user frame, or the end of `messages`)
+returns HTTP 400 `invalid_request_error` with `param: "messages"`. The message names the frame and
+the id, e.g.
+`Invalid parameter: messages[1].tool_calls contains id "call_t1", which has no matching role "tool" message; ...`
+Every call of a batch must be answered, but the results may arrive in any order. Before this rule
+the unanswered call was replayed as an ordinary transcript line and the model invented progress it
+could not have made ("I'm checking ticket TCK-77 for its latest status.") with `finish_reason:
+"stop"` — or `content: null` when the call was the last message. An agent loop reads that 200 as a
+finished turn: it records a false answer and never runs the tool. Calls without an `id` (the
+tolerated shorthand form) are not tracked, because nothing could answer them.
+
+Malformed entries are validated before any upstream work, so a bad request body never reaches the
+DTO builders (which read `message.role` and iterate `content`). A non-object message, a non-string
+`role`, or a `content` that is neither a string, an array of content parts, nor `null` returns
+HTTP 400 `invalid_request_error` with `param: "messages"` and the offending path, e.g.
+`Invalid parameter: messages[0].content must be a string, an array of content parts, or null.`
+The same applies to a body that is JSON `null` or a non-object value.
+
+The `role` value itself is checked, case-sensitively: only `system`, `developer`, `user`,
+`assistant` and `tool` are accepted. Any other value (`Tool`, `Assistant`, `asistant`, `function`,
+`AI`, or a trailing space) returns HTTP 400 `invalid_request_error` naming the role and its index.
+Unrecognised roles used to be coerced to `user`, which meant a one-letter case change bypassed the
+orphan-`tool` guard and replayed a tool payload to the model as a user instruction. `developer` is
+compiled to a system frame on both the plain and the tool path, matching OpenAI's replacement of
+`system`.
+
+Input content parts the gateway cannot forward are rejected, never dropped. Only `text`/`input_text`
+(becoming prompt text) and `image_url`/`input_image` (becoming uploaded attachments) have an upstream
+representation; an `input_audio`, `file`, `video_url` or unknown part type returns HTTP 400
+`invalid_request_error` with `param: "messages"` and `code: "unsupported_parameter"`, naming the type.
+Before this rule the part was discarded while the request continued, so the upstream answered an empty
+prompt and the caller got a 200 greeting with `usage.prompt_tokens: 0`. A supported part that carries
+nothing usable — an `image_url` without a `data:`/`http(s)` URL, a `text` part without a string `text` —
+returns 400 with `code: "invalid_request_error"`. A request whose assembled prompt is empty (`content: ""`,
+`content: []`, or a history with no user text) returns 400 `invalid_request_error` instead of an answer
+to nothing. Streaming requests are rejected as JSON before any SSE frame is opened.
+
+A trailing colon is part of the reply text, not markup. Only a colon run at the START of a line can
+grow into a bare genui fence (`^:::`), so `Key details:` ends with its colon in both stream and
+non-stream responses; a line-initial `::` is still withheld until it either completes a fence or is
+dropped at flush.
+
 ---
 
 ## 🧪 Testing
 
-The test suite contains **285 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing:
+The test suite contains **468 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing:
 
 ```bash
 # Run Vitest test suite
@@ -399,11 +495,12 @@ pnpm exec tsc --noEmit
 
 ## 📋 Honest Limitations
 
-- **Model Pass-through**: No name mapping or validation. A missing/empty `model` becomes `"auto"`; any other slug — including slugs the anonymous catalog does not contain, e.g. `gpt-4o` — is forwarded upstream verbatim and echoed back verbatim in the response `model` field. Read `GET /v1/models` for the real catalog.
+- **Model Pass-through**: No name mapping. `model` is required: a missing, blank or non-string value is rejected with `400 invalid_request_error` (`param: "model"`) before any upstream call. Any supplied slug — including slugs the anonymous catalog does not contain, e.g. `gpt-4o` — is forwarded upstream verbatim and echoed back verbatim in the response `model` field. Read `GET /v1/models` for the real catalog.
 - **Web Search ON by default**: requests send `forceUseSearch: true`; reply citations are auto-formatted as Markdown links. Per-request opt-out: `"search": false`.
 - **Sampling Knobs**: Knobs like `temperature`, `top_p`, `seed` are accepted for client compatibility, but ignored by upstream.
+- **Response-shape parameters are rejected, not ignored**: `n` and `logprobs` change the *structure* of the reply, so the single-session anonymous upstream cannot fake them. `n: 1` (or omission) is accepted; `n > 1` returns `400` with `param: "n"`, `code: "unsupported_parameter"`, and an illegal `n` (`0`, negative, fractional, non-number) returns `400` with `param: "n"`, `code: "invalid_request_error"`. `logprobs: true` returns `400` with `param: "logprobs"`, `code: "unsupported_parameter"`; a non-boolean `logprobs` is `400 invalid_request_error`; `top_logprobs` without `logprobs: false` is `400`. The same rule covers reply payload type: `response_format: {"type":"json_object"}` and `{"type":"json_schema",…}` return `400` with `param: "response_format"`, `code: "unsupported_parameter"` (the upstream has no JSON mode, so prose would fail the caller's own `JSON.parse`), while `{"type":"text"}` and omission are accepted; `modalities` naming `"audio"` is `400` with `param: "modalities"`, and any `audio` section is `400` with `param: "audio"` (no audio output), while `modalities: ["text"]` is accepted. All rejections happen before any upstream call, on both the streaming and non-streaming paths.
 - **Multimodal**: Image parts are supported (re-uploaded to the anonymous file pipeline, ~10 uploads/day per pooled device, pooled automatically). Audio and other attachment types are stripped. Image upload throttling upstream is per-device; the device pool rotates on 429 automatically.
-- **Tool calling**: implemented via a compiled system protocol (the anonymous upstream has no native tools API). On refusal-text replies the gateway transparently retries the turn on fresh devices (up to 3 attempts) for BOTH non-stream and stream requests — behavior is identical, and streaming clients no longer see degraded adherence. Requests with tools default `search` off (the upstream web tool can hijack tool-call turns); set `"search": true` to override. `tool_choice: "none"` disables tool-calling. Note: `"search": false` is sent upstream as `forceUseSearch: false`, but the upstream model may still decide to search on its own — treat the toggle as advisory, not enforced.
+- **Tool calling**: implemented via a compiled system protocol (the anonymous upstream has no native tools API). On refusal-text replies the gateway transparently retries the turn on fresh devices (up to 3 attempts) for BOTH non-stream and stream requests — behavior is identical, and streaming clients no longer see degraded adherence. A reply that carries neither text nor a tool call is retried the same way: upstream ends the turn empty when its own web search returns nothing, and an empty 200 would end an agent loop with no output and no error. Requests with tools default `search` off (the upstream web tool can hijack tool-call turns); set `"search": true` to override. `tool_choice: "none"` disables tool-calling. A `tools` payload the gateway cannot compile is rejected with `400 invalid_request_error` (`param: "tools"`) before any upstream call, on both the streaming and non-streaming paths: `tools` must be an array, every entry must be an object whose `type` is `"function"` and that carries a non-empty name in `function.name` (or the shorthand top-level `name`), and `function.parameters` must be a JSON Schema object when present. Entries without a usable name used to be skipped silently, which switched the whole tool path off and answered a tool request with plain prose and no `tool_calls`. A well-formed list — including `parameters: null` for a tool with no arguments — is accepted unchanged. When the last message is a `role: "tool"` result and `search` is not `true`, a reply that ran `web.run` is a contract violation and is retried the same way. On every other turn `"search": false` is still only advisory: upstream may search on its own.
 - **Regional Restrictions**: Requests originating from Cloudflare edge locations in unsupported countries (e.g. Hong Kong, China) may trigger OpenAI's regional 403 blocks. Deploying with location hints or Smart Placement resolves this.
 
 ---

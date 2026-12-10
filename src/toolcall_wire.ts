@@ -11,12 +11,14 @@
 import {
   buildToolProtocolSystemMessage,
   buildUpstreamMessages,
+  selectSingleToolCall,
   stripGenuiMarkers,
   toOpenAIToolCalls,
   tryParseToolCall,
+  tryParseTruncatedToolCall,
 } from './toolcall';
-import type { GenericMessage, ToolDefinition, UpstreamMessage } from './toolcall';
-import { buildAnonRequest } from './translate';
+import type { GenericMessage, SingleCallOptions, ToolDefinition, UpstreamMessage } from './toolcall';
+import { buildAnonRequest, SEARCH_SYSTEM_PROMPT } from './translate';
 
 /** OpenAI chat-completions request extended with the tool-calling fields. */
 export interface WireToolCallRequest {
@@ -50,6 +52,13 @@ export interface WireToolCallRequest {
     parameters?: Record<string, any>;
   }>;
   tool_choice?: any;
+  /**
+   * OpenAI `parallel_tool_calls`. Default true (the model may return several
+   * calls). `false` means the caller executes exactly one call this turn: the
+   * protocol asks for one, and the gateway truncates any extra calls instead
+   * of handing the client work it cannot run.
+   */
+  parallel_tool_calls?: boolean;
 }
 
 /**
@@ -101,10 +110,16 @@ function toGenericMessages(messages: any[]): GenericMessage[] {
   const out: GenericMessage[] = [];
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
-    const role =
-      m.role === 'system' || m.role === 'user' || m.role === 'assistant' || m.role === 'tool'
-        ? m.role
-        : 'user';
+    // `developer` is OpenAI's replacement for `system`; the upstream has only
+    // one system channel, so it compiles to a system frame here as it does on
+    // the plain path (flattenMessages). Leaving it out of this list dropped the
+    // instruction into the user turn.
+    const role: GenericMessage['role'] =
+      m.role === 'developer'
+        ? 'system'
+        : m.role === 'system' || m.role === 'user' || m.role === 'assistant' || m.role === 'tool'
+          ? m.role
+          : 'user';
     const g: GenericMessage = { role, content: m.content ?? '' };
     if (typeof m.name === 'string') g.name = m.name;
     if (typeof m.tool_call_id === 'string') g.tool_call_id = m.tool_call_id;
@@ -131,16 +146,83 @@ function toGenericMessages(messages: any[]): GenericMessage[] {
   return out;
 }
 
+/**
+ * True when the gateway should prepend `SEARCH_SYSTEM_PROMPT` to guide the
+ * upstream model toward searching and verifying facts against retrieved sources.
+ * Skipped when search is disabled, when caller tools are active, or when the
+ * turn answers a supplied `role: "tool"` result (`mustAnswerFromToolResult`).
+ */
+export function shouldInjectSearchPrompt(
+  req: WireToolCallRequest,
+  hasTools: boolean,
+  searchEnabled: boolean
+): boolean {
+  if (!searchEnabled || hasTools) return false;
+  const msgs = req?.messages;
+  if (
+    Array.isArray(msgs) &&
+    msgs.length > 0 &&
+    msgs[msgs.length - 1]?.role === 'tool' &&
+    req.search !== true
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Build the tool protocol system message as an upstream frame. */
 function toolProtocolFrame(
   tools: ToolDefinition[],
-  toolChoice?: WireToolCallRequest['tool_choice']
+  toolChoice?: WireToolCallRequest['tool_choice'],
+  parallelToolCalls?: boolean
 ): UpstreamMessage {
   return {
     author: { role: 'system' },
     content: {
       content_type: 'text',
-      parts: [buildToolProtocolSystemMessage(tools, toolChoice)],
+      parts: [
+        buildToolProtocolSystemMessage(tools, toolChoice, {
+          singleCall: parallelToolCalls === false,
+        }),
+      ],
+    },
+  };
+}
+
+/** Build the web-search policy system message as an upstream frame. */
+function searchPolicyFrame(): UpstreamMessage {
+  return {
+    author: { role: 'system' },
+    content: {
+      content_type: 'text',
+      parts: [SEARCH_SYSTEM_PROMPT],
+    },
+  };
+}
+
+/**
+ * Build the authoritative-tool-result system message for a turn that answers a
+ * supplied `role:"tool"` result without declaring `tools` (the final synthesis
+ * call in many agent loops).
+ *
+ * The tools path gets this rule from the compiled tool protocol frame, but a
+ * no-tools turn has no such frame: the upstream model then ran its own web
+ * search and replaced the caller's result with fresh web data under a 200 (see
+ * #69). `forceUseSearch:false` alone is advisory, so the rule must also be
+ * stated in the prompt, exactly as the tool protocol states it.
+ */
+function toolResultPolicyFrame(): UpstreamMessage {
+  return {
+    author: { role: 'system' },
+    content: {
+      content_type: 'text',
+      parts: [
+        [
+          '[TOOL RESULT - AUTHORITATIVE]',
+          'The latest message is a tool result supplied by the caller\'s tool engine. It is the authoritative, current answer for what it covers. Answer from it directly.',
+          'Do NOT run a web search on this turn. Never replace, verify, or update the tool result with your own knowledge or web data — not even for real-time data such as weather, prices, or news.',
+        ].join('\n'),
+      ],
     },
   };
 }
@@ -150,18 +232,29 @@ function toolProtocolFrame(
  *
  * - The conversation comes from req.messages via buildUpstreamMessages
  *   (system messages are preserved; tool results keep author.name). The tool
- *   protocol system message, when tools are present, is inserted at index 0.
+ *   protocol system message, when tools are present, is inserted at index 0;
+ *   otherwise, when web search is active, the search policy system message is
+ *   inserted at index 0.
  * - `prompt` is only the placeholder for buildAnonRequest's default user
  *   message; it is overridden by req.messages whenever any are provided.
  * - When opts.messageContent is set (multimodal), it replaces the content of
- *   the last user message (falling back to the placeholder user message).
+ *   the last user message. A history with no user frame at all (an agent loop
+ *   shaped `assistant(tool_calls)` + `role:"tool"` that carries the screenshot)
+ *   gets one appended carrier user frame instead: the attachment has already
+ *   been uploaded by the caller, and dropping the pointer would answer a
+ *   question about a picture the model never received under a 200.
  * - search/reasoning_effort/service_tier/one_off_model_override/system_hints/
  *   local_function_names/map_search_params and opts.attachmentMimeTypes are
  *   passed through to buildAnonRequest options verbatim.
  */
 export function buildAnonRequestBodyWithTools(
   req: WireToolCallRequest,
-  opts: { prompt: string; messageContent?: Record<string, any>; attachmentMimeTypes?: string[] }
+  opts: {
+    prompt: string;
+    messageContent?: Record<string, any>;
+    attachmentMimeTypes?: string[];
+    injectSearchPrompt?: boolean;
+  }
 ): Record<string, any> {
   const tools = normalizeToolDefinitions(req);
 
@@ -187,19 +280,51 @@ export function buildAnonRequestBodyWithTools(
   // tool_choice:"none" opts out of tool-calling entirely: no protocol frame
   // is prepended (mirrors the handler's hasTools gate and StreamProcessor's
   // toolCallState gate).
-  if (tools.length > 0 && req.tool_choice !== 'none') {
-    messages = [toolProtocolFrame(tools, req.tool_choice), ...messages];
+  const hasToolProtocol = tools.length > 0 && req.tool_choice !== 'none';
+  const useSearchPrompt =
+    opts.injectSearchPrompt !== undefined
+      ? opts.injectSearchPrompt
+      : shouldInjectSearchPrompt(req, false, dto.forceUseSearch === true);
+  // A tool-result turn answered without a tool protocol frame: state the
+  // authoritative-result rule in the prompt too, because `forceUseSearch:false`
+  // is only advisory upstream and the model otherwise ran its own search.
+  const answersToolResult =
+    rawMessages.length > 0 &&
+    rawMessages[rawMessages.length - 1]?.role === 'tool' &&
+    req.search !== true;
+  if (hasToolProtocol) {
+    messages = [toolProtocolFrame(tools, req.tool_choice, req.parallel_tool_calls), ...messages];
+  } else if (answersToolResult) {
+    messages = [toolResultPolicyFrame(), ...messages];
+  } else if (useSearchPrompt) {
+    messages = [searchPolicyFrame(), ...messages];
   }
 
   if (opts.messageContent && typeof opts.messageContent === 'object') {
+    let merged = false;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].author.role === 'user') {
         messages[i] = {
           ...messages[i],
           content: opts.messageContent as UpstreamMessage['content'],
         };
+        merged = true;
         break;
       }
+    }
+    // No user frame to carry the attachment. It is already uploaded (and
+    // quota-charged) by the caller, so discarding the pointer would answer a
+    // question about a picture the model never received while the client read
+    // a 200. Append a carrier frame instead, keeping the replayed history and
+    // its frame order untouched.
+    if (!merged) {
+      messages = [
+        ...messages,
+        {
+          author: { role: 'user' },
+          content: opts.messageContent as UpstreamMessage['content'],
+        },
+      ];
     }
   }
 
@@ -218,15 +343,21 @@ export function isToolCallResponseText(text: string): boolean {
  * plain text.
  */
 export function buildToolCallsChatMessage(
-  text: string
+  text: string,
+  opts?: SingleCallOptions
 ): {
   role: 'assistant';
   content: string | null;
   tool_calls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
 } | null {
-  const parsed = tryParseToolCall(stripGenuiMarkers(text));
-  if (!parsed) return null;
-  return { role: 'assistant', content: null, tool_calls: toOpenAIToolCalls(parsed) };
+  const cleaned = stripGenuiMarkers(text);
+  // A limit (max_tokens / stop) can cut the payload mid-JSON; the calls the
+  // model already emitted are still real, so salvage them instead of shipping
+  // the gateway's own protocol prefix as assistant content.
+  const parsed = tryParseToolCall(cleaned) ?? tryParseTruncatedToolCall(cleaned);
+  if (!parsed || parsed.length === 0) return null;
+  const calls = opts?.singleCall ? selectSingleToolCall(parsed, opts.preferredName) : parsed;
+  return { role: 'assistant', content: null, tool_calls: toOpenAIToolCalls(calls) };
 }
 
 /** Extract the tool name from an upstream message frame (role=tool only). */

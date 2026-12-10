@@ -36,6 +36,7 @@
   - 清洗 PUA 私有字符（`\ue200` ~ `\ue201`）以及未包含标记的 ASCII 引用（如 `turn0news...`）。
   - 解析搜索结果元数据，将引用标记自动替换为 Markdown 链接（`[来源标题](URL)`）。
   - 自动暂留并处理跨 SSE 帧边界的未闭合引用碎片，避免漏字或泄漏未完成标签。
+  - 保留 `entity` 标注里的显示名（`entity["type","Name",…]`），不再把这个词从句子里删掉。
 - **🛑 客户端流式中断响应（AbortSignal）**：全链路监听客户端断开连接。当用户在前端点击“停止生成”或关闭网页时，立即中止与 OpenAI 的上游请求，彻底杜绝 Worker CPU 与上游额度浪费。
 - **🌏 精确的中日韩（CJK）Token 统计**：针对汉字/假名/谚文字符进行加权统计（中文约 1.5 token/字），与官方 `tiktoken` 表现高度贴近。
 - **🔑 双鉴权请求头支持**：同时支持标准的 `Authorization: Bearer <key>` 与 `x-api-key: <key>`，方便与各类客户端集成。
@@ -43,7 +44,7 @@
 - **📋 动态真实模型目录**：`GET /v1/models` 不再读静态配置，改为实时代理上游匿名目录（`GET backend-anon/models`）：`gpt-5-5`、`gpt-5-6`、`gpt-5-3-mini`、`gpt-5-5-mini`、`gpt-5-6-mini`、`auto`。KV 缓存 1 小时，上游不可达时回退 `["auto"]`。**无名称映射**：客户端传入的 slug 原样透传，可自选 gpt-5-6 或更省配额的 mini。
 - **🔎 联网搜索默认开启**：所有请求自动携带 `forceUseSearch: true`，引用自动渲染为 Markdown 链接。单次关闭：`"search": false`。
 - **🖼 匿名图片理解（看图）**：OpenAI `image_url` / `input_image` 内容部分（data URL 或 http(s) URL）会被透明地重新上传到上游匿名文件管线，并以 `image_asset_pointer` 形式随消息发送 —— 无需登录。支持单条消息多图与流式输出。
-- **🛠 OpenAI 工具调用（Function Calling）**：传入标准 `tools` 定义即可；网关把工具协议编译进上游 system 消息，解析模型工具调用回复，返回 assistant `tool_calls` 与 `finish_reason: "tool_calls"`（含流式 delta）。执行后以 `role: "tool"` 消息回灌即可进入下一轮。
+- **🛠 OpenAI 工具调用（Function Calling）**：传入标准 `tools` 定义即可；网关把工具协议编译进上游 system 消息，解析模型工具调用回复，返回 assistant `tool_calls` 与 `finish_reason: "tool_calls"`（含流式 delta）。执行后以 `role: "tool"` 消息回灌即可进入下一轮。工具结果是权威答案：若模型改去自行联网搜索，且请求没有 `"search": true`，这一轮会重试。
 - **📍 可配置 Placement / 出站区域**：`wrangler.jsonc` 内置 `"placement": { "region": "aws:us-west-2" }`，使 Worker 无论客户端从哪里接入均在美国机房执行（修复香港等地边缘出站被区域封锁的问题）。
 
 ---
@@ -201,6 +202,10 @@ curl -X POST https://<your-worker>.workers.dev/v1/chat/completions \
 - 不带 `stream_options.include_usage` 时，任何分片都不会携带 `usage`。
 - token 数为近似值（启发式估算：中日韩文字按每字约 1.5 计，其余字符按每 4 字符约 1 计），任何非空文本至少记 1。
 - 等待上游较久时，网关会发送 SSE `: ping` 注释行以保活连接。
+- `stream`、`stream_options.include_usage`、`search` 必须是**真正的布尔值**。非布尔取值
+  （`"false"`、`0`、`{}` 等）会返回 `400 invalid_request_error` 并指明字段名，不再按真值语义
+  静默转换 —— 旧行为会让 `"stream": "false"` 返回 SSE 流、让 `include_usage: "false"` 仍然发用量帧。
+  传 `null` 视为未提供，保持默认行为。
 
 #### 非流式对话 (`stream: false`):
 
@@ -288,6 +293,10 @@ response = client.chat.completions.create(
 - 支持单条消息多图（按顺序附带）。
 - 上传使用每设备匿名配额（每池化设备每日约 10 次）；触发 429 时设备池自动轮换。
 - 图片 URL 由 Worker 抓取 —— 内网/私有地址不可达。
+- Worker 取不到的图片 URL 属于调用方的错误：整个请求返回 HTTP 400 `invalid_request_error`，消息里给出
+  该 URL 与原因（`Failed to fetch image <url>: HTTP 404`、`... : Network connection lost.`、
+  `... did not return an image`）。这类失败不再是 500：DNS 解析失败与连接被拒曾以 `api_error` 出现，
+  客户端会把它当作网关故障重试。拒绝发生在上游调用之前，不消耗设备配额。
 
 ### 4. 工具调用（Function Calling）
 
@@ -335,15 +344,42 @@ print(response.choices[0].message.content)  # "John Hartman 在 HQ-North 的 7 �
 
 流式模式会输出 `delta.tool_calls` 帧与 `finish_reason: "tool_calls"`。
 
+旧版的 `functions` / `function_call` 字段**不受支持**：网关只把 `tools` 编译进上游协议，
+因此携带非空 `functions` 的请求（无论 `function_call` 缺省、为 `"auto"`，还是点名某个函数）
+一律返回 `400 invalid_request_error`（`param: "functions"`、`code: "unsupported_parameter"`），
+而不是当成普通对话回一段散文并给出 `finish_reason: "stop"`。请改用 `tools` / `tool_choice`。
+有两种形状仍然放行，因为它们本就不要求调用：`functions` 缺省/为空，以及
+`function_call: "none"`（语义即"按普通对话回答"）。未声明任何 `functions` 却发了
+`function_call`，属于请求体错误（`param: "function_call"`）。
+
+普通 JSON 回答属于正文、不是工具调用：请求带了 `tools` 但模型回复的是一份普通 JSON 文档
+（以 `{` 开头、没有 `tool_calls`）时，流式结束会把缓冲的这段文本作为 `delta.content` 帧下发。
+工具调用检测只在"仍可能解析成工具调用约定"期间扣留文本，turn 结束时的兜底 drain 保证回复
+不会因为这个缓冲而丢失。
+
 `tool_choice` 的处理规则：
 
 - `"none"`：完全禁用工具调用（请求中不会编译任何工具协议文案）。
-- `"auto"`（默认值）：由模型自行决定是否调用工具；直接给出文本回答时按原样返回。
+- `"auto"`（默认值）：由模型自行决定是否调用工具；直接给出文本回答时按原样返回。若回复既无文本
+  也无工具调用，则视为违约并按下方同样方式换新设备有界重试 —— 上游在自身联网搜索零结果时会直接
+  以空文本结束该轮。
 - `"required"`：要求必须调用工具。由于匿名上游没有原生 tool-choice 开关，网关不仅会编译语气更
   强制的协议文案，**还会强制校验**：未产生工具调用的回复会在新设备上有界重试，第一个符合约定的
   结果胜出；若所有尝试都违约，则返回最后一次的回复而不是报错。
 - `{"type": "function", "function": {"name": "X"}}`：同上，并且要求回复必须调用**该**工具 ——
   调用其它工具同样视为违约并触发重试。
+- `tool_choice` 会在**发起任何上游请求之前**与 `tools` 交叉校验：点名未声明的函数、`"required"`
+  却没有 `tools`、或取值非法，一律返回 `400 invalid_request_error`（`param: "tool_choice"`）。
+  否则一个无法满足的强制条款会被编译成不可能完成的指令，每次回复都被判为违约，白跑 4 轮上游重试
+  后才退化成纯文本 `200`。
+
+`parallel_tool_calls` 的处理规则（默认 `true`）：
+
+- `true` 或不传：返回解析出的全部工具调用（行为不变）。
+- `false`：调用方每轮只能执行一个调用，因此协议会要求模型只给一个调用，网关也只会保留一个 ——
+  命名 `tool_choice` 点名的那个优先，否则取第一个。流式只发一帧 `delta.tool_calls`（`index: 0`）；
+  非流式返回只含一个元素的 `tool_calls` 数组。两者都保持 `finish_reason: "tool_calls"`。
+- 非布尔值会返回 HTTP 400 `invalid_request_error`（`param: "parallel_tool_calls"`）。
 
 ### 5. 常见客户端配置（NextChat、Chatbox、Cursor、Cline 等）
 
@@ -357,6 +393,43 @@ print(response.choices[0].message.content)  # "John Hartman 在 HQ-North 的 7 �
 网关会直接返回 HTTP 400 `invalid_request_error`（与 OpenAI 行为一致），而不是给它一个 200 的
 普通聊天回复 —— 静默接受这种孤立消息会把工具结果当作用户意图喂给模型，从而掩盖客户端的 bug。
 
+反向的同一问题同样拒绝：某个 assistant `tool_calls[].id` 在历史继续之前（下一条 assistant/user
+消息，或 `messages` 结尾）始终没有对应的 `role: "tool"` 消息作答时，返回 HTTP 400
+`invalid_request_error`（`param: "messages"`），报文指出帧位置与 id，例如
+`Invalid parameter: messages[1].tool_calls contains id "call_t1", which has no matching role "tool" message; ...`
+同一批次的每个调用都必须作答，但结果可以乱序到达。此前这种未作答的调用会被当成普通历史文本回放，
+模型于是编造自己根本没执行过的进度（"I'm checking ticket TCK-77 for its latest status."），且
+`finish_reason` 为 `"stop"`；若该调用就是最后一条消息，`content` 甚至是 `null`。agent 循环会把这个
+200 当成已完成的轮次，记录一个假答案并永远不再执行该工具。没有 `id` 的简写形式不在追踪范围内，
+因为它的结果本来就无法匹配。
+
+每条消息的形态都会在发起任何上游请求之前校验，畸形请求体不会再流到 DTO 构造层（那里会读取
+`message.role` 并遍历 `content`）。消息不是对象、`role` 不是字符串、或 `content` 既不是字符串、
+也不是内容片段数组、也不是 `null`，一律返回 HTTP 400 `invalid_request_error`（`param: "messages"`）
+并指出出错路径，例如
+`Invalid parameter: messages[0].content must be a string, an array of content parts, or null.`
+请求体本身是 JSON `null` 或非对象值时同样返回 400。
+
+`role` 的取值本身会被校验，且大小写敏感：只接受 `system`、`developer`、`user`、`assistant`、
+`tool`。其余取值（`Tool`、`Assistant`、`asistant`、`function`、`AI`、带尾随空格等）一律返回
+HTTP 400 `invalid_request_error`，并指出非法 role 与其下标。过去未知 role 会被降级成 `user`，
+于是只改一个字母的大小写就能绕过孤立 `tool` 护栏，把工具载荷当成用户指令回灌给模型。
+`developer` 在普通路径与工具路径上都编译成 system 帧，与 OpenAI 用 `developer` 取代 `system`
+的约定一致。
+
+网关无法转发的输入内容片段一律拒绝，绝不静默丢弃。只有 `text`/`input_text`（转成 prompt 文本）与
+`image_url`/`input_image`（转成上传附件）有对应的上游表示；`input_audio`、`file`、`video_url` 或未知
+类型会返回 HTTP 400 `invalid_request_error`（`param: "messages"`、`code: "unsupported_parameter"`）并
+点名该类型。在此之前这类片段会被丢掉而请求继续执行，上游收到空 prompt，客户端拿到 200 的一句寒暄
+和 `usage.prompt_tokens: 0`。声称支持但实际不可用的情况——`image_url` 没有 `data:`/`http(s)` URL、
+`text` 片段没有字符串 `text`——返回 400（`code: "invalid_request_error"`）。组装后的 prompt 为空
+（`content: ""`、`content: []`，或整段历史没有用户文本）时返回 400 `invalid_request_error`，而不是
+回答一个空问题。流式请求在任何 SSE 帧打开之前就以 JSON 形式返回 400。
+
+回复末尾的冒号属于正文，不属于标记。只有**行首**的冒号串才可能长成裸 genui 围栏（`^:::`），
+因此 `Key details:` 在流式与非流式中都会保留末尾冒号；行首的 `::` 仍会被暂扣，直到它补全成
+围栏或在 flush 时被丢弃。
+
 ---
 
 ## 🧪 自动化测试与质量检验
@@ -364,7 +437,7 @@ print(response.choices[0].message.content)  # "John Hartman 在 HQ-North 的 7 �
 本项目包含完整的单元测试与端到端测试套件，涵盖协议转换、引用清洗、三阶段状态机、KV 轮换淘汰与流式差分：
 
 ```bash
-# 运行全部 285 项测试用例 (基于 Vitest)
+# 运行全部 445 项测试用例 (基于 Vitest)
 pnpm test
 
 # 严格 TypeScript 类型检查
@@ -375,11 +448,11 @@ pnpm exec tsc --noEmit
 
 ## 📋 客观局限性说明
 
-- **模型透传**：不做名称映射，也不做校验。`model` 缺失或为空时按 `"auto"` 处理；其余任何 slug —— 包括匿名目录里并不存在的（如 `gpt-4o`）—— 都会原样转发给上游，并在响应 `model` 字段中原样回显。请通过 `GET /v1/models` 获取真实目录。
+- **模型透传**：不做名称映射。`model` 为必填；缺失、空白或非字符串时，在发起任何上游请求之前直接返回 `400 invalid_request_error`（`param: "model"`）。其余任何 slug —— 包括匿名目录里并不存在的（如 `gpt-4o`）—— 都会原样转发给上游，并在响应 `model` 字段中原样回显。请通过 `GET /v1/models` 获取真实目录。
 - **联网搜索默认开启**：请求携带 `forceUseSearch: true`，引用自动整理为 Markdown 链接。单次请求关闭：`"search": false`。
 - **采样参数**：上游匿名层不支持 `temperature`、`top_p`、`seed`；网关会正常吸收这些参数以兼容客户端，但不会影响上游输出。函数调用与工具调用本身不受此限制。
 - **多模态**：支持图片部分（自动重上传至匿名文件管线，每设备每日约 10 次上传配额，由设备池自动轮换）；音频及其他附件类型仍会被剔除。
-- **工具调用**：通过编译的 system 协议实现（匿名上游无原生 tools API）。模型服从度因匿名副本而异；网关检测到“拒绝文案”时会自动换新设备重试（最多 3 次），**流式与非流式行为一致** —— 流式客户端不再显著劣于非流式。带 tools 的请求默认关闭联网搜索（上游 web 工具可能劫持工具调用轮次）；用 `"search": true` 可显式开启。`tool_choice: "none"` 完全禁用工具调用。注：`"search": false` 会以 `forceUseSearch: false` 透传上游，但上游模型仍可能自行搜索 —— 该开关仅为建议而非强制。
+- **工具调用**：通过编译的 system 协议实现（匿名上游无原生 tools API）。模型服从度因匿名副本而异；网关检测到“拒绝文案”时会自动换新设备重试（最多 3 次），**流式与非流式行为一致** —— 流式客户端不再显著劣于非流式。既无文本也无工具调用的回复同样会重试：上游在自身联网搜索零结果时会直接以空文本结束该轮，一条空的 200 响应会让 agent 循环无输出、无报错地结束。带 tools 的请求默认关闭联网搜索（上游 web 工具可能劫持工具调用轮次）；用 `"search": true` 可显式开启。`tool_choice: "none"` 完全禁用工具调用。当最后一条消息是 `role: "tool"` 结果、且请求没有 `"search": true` 时，模型若跑了 `web.run`，该回复视为违约并按同样方式重试。其余轮次里 `"search": false` 仍只是建议：上游模型仍可能自行搜索。
 - **边缘地区限制**：OpenAI 对部分国家/地区（如中国香港节点）有 IP 封锁。若你的 Worker 请求正好经由受限地区节点出站，可能会遇到 OpenAI 的地区性 403。可配置 Cloudflare Smart Placement 或 Location Hint 优化出站。
 
 ---

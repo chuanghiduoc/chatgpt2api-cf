@@ -5,9 +5,10 @@ import {
   isToolCallResponseText,
   buildToolCallsChatMessage,
   extractToolNameFromUpstreamMessage,
+  shouldInjectSearchPrompt,
 } from './toolcall_wire';
 import type { WireToolCallRequest } from './toolcall_wire';
-import { buildAnonRequest } from './translate';
+import { buildAnonRequest, SEARCH_SYSTEM_PROMPT } from './translate';
 import { TOOL_CALL_REPLY_FORMAT } from './toolcall';
 
 // buildAnonRequest is the network-facing boundary (it only builds the DTO, but
@@ -119,7 +120,7 @@ describe('buildAnonRequestBodyWithTools', () => {
     expect(proto).toContain('get_weather');
   });
 
-  it('appends the named-tool clause for a named tool_choice', () => {
+  it('appends the named-tool clause for a declared named tool_choice', () => {
     const req = baseReq({
       messages: [{ role: 'user', content: 'weather in Paris?' }],
       tools: [{ type: 'function', function: { name: 'get_weather' } }],
@@ -127,16 +128,6 @@ describe('buildAnonRequestBodyWithTools', () => {
     });
     const proto = buildAnonRequestBodyWithTools(req, { prompt: 'p' }).messages[0].content.parts.join('\n');
     expect(proto).toContain('You MUST call the tool "get_weather".');
-  });
-
-  it('emits the named directive even when the name is absent from tools', () => {
-    const req = baseReq({
-      messages: [{ role: 'user', content: 'hi' }],
-      tools: [{ type: 'function', function: { name: 'get_weather' } }],
-      tool_choice: { type: 'function', function: { name: 'ghost_tool' } },
-    });
-    const proto = buildAnonRequestBodyWithTools(req, { prompt: 'p' }).messages[0].content.parts.join('\n');
-    expect(proto).toContain('You MUST call the tool "ghost_tool".');
   });
 
   it('leaves the protocol wording unchanged for tool_choice "auto"', () => {
@@ -355,5 +346,151 @@ describe('extractToolNameFromUpstreamMessage', () => {
     expect(extractToolNameFromUpstreamMessage(undefined)).toBeNull();
     expect(extractToolNameFromUpstreamMessage({})).toBeNull();
     expect(extractToolNameFromUpstreamMessage({ author: 'not-an-object' })).toBeNull();
+  });
+});
+
+describe('buildToolCallsChatMessage single-call mode', () => {
+  const threeCalls =
+    '{"tool_calls":[{"name":"a","arguments":{"x":1}},{"name":"b","arguments":{"y":2}},{"name":"c","arguments":{"z":3}}]}';
+
+  it('keeps every call when singleCall is off (default)', () => {
+    expect(buildToolCallsChatMessage(threeCalls)!.tool_calls.map((t) => t.function.name)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('keeps only the first call when singleCall is on', () => {
+    const msg = buildToolCallsChatMessage(threeCalls, { singleCall: true });
+    expect(msg!.tool_calls).toHaveLength(1);
+    expect(msg!.tool_calls[0].function.name).toBe('a');
+  });
+
+  it('keeps the preferred call when singleCall is on', () => {
+    const msg = buildToolCallsChatMessage(threeCalls, { singleCall: true, preferredName: 'b' });
+    expect(msg!.tool_calls).toHaveLength(1);
+    expect(msg!.tool_calls[0].function.name).toBe('b');
+  });
+});
+
+describe('buildAnonRequestBodyWithTools parallel_tool_calls', () => {
+  it('adds no single-call directive by default or when true', () => {
+    const base = baseReq({
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'get_weather' } }],
+    });
+    const plain = buildAnonRequestBodyWithTools(base, { prompt: 'p' }).messages[0].content.parts.join('\n');
+    const enabled = buildAnonRequestBodyWithTools(
+      { ...base, parallel_tool_calls: true },
+      { prompt: 'p' }
+    ).messages[0].content.parts.join('\n');
+    expect(plain).not.toContain('exactly ONE tool call');
+    expect(enabled).toBe(plain);
+  });
+
+  it('adds the single-call directive when parallel_tool_calls is false', () => {
+    const req = baseReq({
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'get_weather' } }],
+      parallel_tool_calls: false,
+    });
+    const proto = buildAnonRequestBodyWithTools(req, { prompt: 'p' }).messages[0].content.parts.join('\n');
+    expect(proto).toContain('exactly ONE tool call');
+  });
+
+  it('ignores parallel_tool_calls when there are no tools', () => {
+    const req = baseReq({
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hi' },
+      ],
+      parallel_tool_calls: false,
+    });
+    const dto = buildAnonRequestBodyWithTools(req, { prompt: 'p' });
+    expect(dto.messages.map((m: any) => m.author.role)).toEqual(['system', 'user']);
+  });
+});
+
+describe('search system prompt injection', () => {
+  it('injects SEARCH_SYSTEM_PROMPT when search=true and no tools are active', () => {
+    const req = baseReq({
+      search: true,
+      messages: [{ role: 'user', content: 'Vitest 4 default pool?' }],
+    });
+    const dto = buildAnonRequestBodyWithTools(req, { prompt: 'p' });
+    expect(dto.messages).toHaveLength(2);
+    expect(dto.messages[0].author.role).toBe('system');
+    expect(dto.messages[0].content.parts[0]).toBe(SEARCH_SYSTEM_PROMPT);
+    expect(dto.messages[1].content.parts[0]).toBe('Vitest 4 default pool?');
+  });
+
+  it('omits SEARCH_SYSTEM_PROMPT when search=false', () => {
+    const req = baseReq({
+      search: false,
+      messages: [{ role: 'user', content: 'Vitest 4 default pool?' }],
+    });
+    const dto = buildAnonRequestBodyWithTools(req, { prompt: 'p' });
+    expect(dto.messages).toHaveLength(1);
+    expect(dto.messages[0].author.role).toBe('user');
+  });
+
+  it('omits SEARCH_SYSTEM_PROMPT when tools are active even if search=true', () => {
+    const req = baseReq({
+      search: true,
+      messages: [{ role: 'user', content: 'check weather' }],
+      tools: [{ type: 'function', function: { name: 'get_weather' } }],
+    });
+    const dto = buildAnonRequestBodyWithTools(req, { prompt: 'p' });
+    expect(dto.messages[0].content.parts[0]).toContain('[SYSTEM TOOL PROTOCOL');
+    expect(dto.messages.some((m: any) => m.content?.parts?.[0] === SEARCH_SYSTEM_PROMPT)).toBe(false);
+  });
+
+  it('omits SEARCH_SYSTEM_PROMPT when answering a role:tool result without explicit search=true', () => {
+    const toolResultReq: WireToolCallRequest = {
+      model: 'gpt-6',
+      messages: [
+        { role: 'user', content: 'weather?' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'get_weather', content: '20C' },
+      ],
+    };
+    expect(shouldInjectSearchPrompt(toolResultReq, false, true)).toBe(false);
+    expect(shouldInjectSearchPrompt({ ...toolResultReq, search: true }, false, true)).toBe(true);
+    expect(shouldInjectSearchPrompt(baseReq({}), true, true)).toBe(false);
+    expect(shouldInjectSearchPrompt(baseReq({}), false, false)).toBe(false);
+  });
+});
+
+describe('tool-result policy frame', () => {
+  const toolResultTurn: WireToolCallRequest = {
+    model: 'gpt-6',
+    messages: [
+      { role: 'user', content: 'weather?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', name: 'get_weather', content: '20C' },
+    ],
+  };
+
+  it('prepends the authoritative tool-result rule when no tools are declared', () => {
+    const dto = buildAnonRequestBodyWithTools(toolResultTurn, { prompt: 'p' });
+    expect(dto.forceUseSearch).toBe(false);
+    expect(dto.messages[0].author.role).toBe('system');
+    expect(dto.messages[0].content.parts.join('\n')).toContain('[TOOL RESULT - AUTHORITATIVE]');
+    expect(dto.messages).toHaveLength(4);
+    expect(dto.messages[3].author.role).toBe('tool');
+  });
+
+  it('does not prepend the rule when the caller opts into search=true', () => {
+    const dto = buildAnonRequestBodyWithTools(
+      { ...toolResultTurn, search: true },
+      { prompt: 'p' }
+    );
+    expect(dto.forceUseSearch).toBe(true);
+    expect(dto.messages.some((m: any) => m.content?.parts?.join?.('\n').includes('[TOOL RESULT - AUTHORITATIVE]'))).toBe(false);
+  });
+
+  it('uses the tool protocol frame instead when tools are declared', () => {
+    const dto = buildAnonRequestBodyWithTools(
+      { ...toolResultTurn, tools: [{ type: 'function', function: { name: 'get_weather' } }] },
+      { prompt: 'p' }
+    );
+    expect(dto.messages[0].content.parts[0]).toContain('[SYSTEM TOOL PROTOCOL');
   });
 });

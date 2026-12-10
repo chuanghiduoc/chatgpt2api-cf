@@ -58,6 +58,19 @@ function extractImageUrl(part: { type: string; [k: string]: any }): string | nul
   return null;
 }
 
+/**
+ * True when an image part carries a URL the upload path can actually fetch.
+ * `collectImageRefs` is the resolver, so a part it would skip contributes
+ * nothing to the request — a caller that sent one has lost its image.
+ */
+export function isUsableImagePart(part: Record<string, unknown>): boolean {
+  if (part.type !== 'image_url' && part.type !== 'input_image') {
+    return false;
+  }
+  const refs = collectImageRefs([part as unknown as OpenAIContentParts[number]]);
+  return refs.length > 0;
+}
+
 /** True for data: URLs (data:[mediatype][;base64],<data>). */
 function isDataUrl(s: string): boolean {
   return /^data:/i.test(s);
@@ -247,7 +260,21 @@ export async function resolveImage(
     bytes = decoded.bytes;
     mimeType = decoded.mimeType;
   } else {
-    const res = await fetcher(ref.source, { method: 'GET' });
+    // A rejected fetch (DNS failure, connection refused, TLS/proxy abort) is a
+    // property of the caller-supplied URL, not a gateway fault. Without this
+    // wrap the raw transport text ("Network connection lost.") escapes, the
+    // handler's caller-fault classifier does not recognise it, and the caller
+    // gets 500 api_error for its own bad URL. A client abort is rethrown as-is:
+    // cancelling a request is not a payload error.
+    let res: Response;
+    try {
+      res = await fetcher(ref.source, { method: 'GET' });
+    } catch (err) {
+      // AbortSignal cancellation surfaces as a DOMException named AbortError.
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to fetch image ${ref.source}: ${reason}`);
+    }
     if (!res.ok) {
       throw new Error(`Failed to fetch image ${ref.source}: HTTP ${res.status}`);
     }

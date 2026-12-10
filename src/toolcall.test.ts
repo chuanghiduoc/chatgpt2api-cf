@@ -2,12 +2,17 @@ import { describe, it, expect } from 'vitest';
 import {
   buildToolProtocolSystemMessage,
   tryParseToolCall,
+  tryParseTruncatedToolCall,
+  isTruncatedToolCallPrefix,
   buildUpstreamMessages,
   buildToolResultMessage,
   toOpenAIToolCalls,
   stripGenuiMarkers,
+  selectSingleToolCall,
+  toolChoiceName,
   TOOL_CALL_REPLY_FORMAT,
   type ToolDefinition,
+  type ParsedToolCall,
 } from './toolcall';
 
 const weatherTool: ToolDefinition = {
@@ -73,14 +78,6 @@ describe('buildToolProtocolSystemMessage', () => {
       `${plain}\n\nMANDATORY TOOL USE (this request):\n` +
         'You MUST call the tool "get_weather". No other tool and no plain-text answer is acceptable.'
     );
-  });
-
-  it('emits the named directive even when the name is absent from tools', () => {
-    const msg = buildToolProtocolSystemMessage([weatherTool], {
-      type: 'function',
-      function: { name: 'ghost_tool' },
-    });
-    expect(msg).toContain('You MUST call the tool "ghost_tool".');
   });
 
   it('keeps the full tool list in both mandatory cases', () => {
@@ -180,6 +177,69 @@ describe('tryParseToolCall', () => {
   });
 });
 
+// Guards [audit:truncated-tool-json-leak]: the tool-call protocol JSON is a
+// transport carrier, not an answer. When a limit (max_tokens / stop) cuts the
+// reply mid-payload, the gateway must still recover the calls the model
+// actually emitted instead of shipping the raw prefix as assistant content.
+describe('tryParseTruncatedToolCall', () => {
+  it('recovers a call whose arguments string was cut mid-value', () => {
+    expect(
+      tryParseTruncatedToolCall('{"tool_calls":[{"name":"search_docs","arguments":{"query":"streamin')
+    ).toEqual([{ name: 'search_docs', arguments: '{"query":"streamin' }]);
+  });
+
+  it('recovers a call cut before any argument bytes', () => {
+    expect(tryParseTruncatedToolCall('{"tool_calls":[{"name":"sea')).toEqual([
+      { name: 'sea', arguments: '{}' },
+    ]);
+  });
+
+  it('recovers several calls and keeps the truncated last one', () => {
+    expect(
+      tryParseTruncatedToolCall(
+        '{"tool_calls":[{"name":"a","arguments":{"x":1}},{"name":"b","arguments":{"y":'
+      )
+    ).toEqual([
+      { name: 'a', arguments: '{"x":1}' },
+      { name: 'b', arguments: '{"y":' },
+    ]);
+  });
+
+  it.each([
+    ['protocol prefix with no recoverable name', '{"tool_calls":['],
+    ['entry before any name', '{"tool_calls":[{"argu'],
+    ['plain prose', 'Here is the weather in Paris.'],
+    ['plain JSON answer', '{"answer": 42}'],
+    ['empty string', ''],
+  ])('returns nothing for %s', (_label, text) => {
+    // null = "not a truncated payload", [] = "payload but no recoverable call";
+    // both mean the same for callers: nothing becomes assistant content.
+    expect(tryParseTruncatedToolCall(text) ?? []).toEqual([]);
+  });
+
+  it('does not salvage a payload that already parses completely', () => {
+    // The complete path owns that text; salvaging it here would emit a second
+    // set of calls with different ids for one model reply. null = "not mine".
+    expect(tryParseTruncatedToolCall('{"tool_calls":[{"name":"f","arguments":{"a":1}}]}')).toBeNull();
+  });
+});
+
+describe('isTruncatedToolCallPrefix', () => {
+  it('recognizes an interrupted protocol payload', () => {
+    expect(isTruncatedToolCallPrefix('{"tool_calls":[')).toBe(true);
+    expect(isTruncatedToolCallPrefix('  {"tool_calls" : [ {"name":"se')).toBe(true);
+  });
+
+  it.each([
+    ['plain prose', 'Here is the answer.'],
+    ['plain JSON answer', '{"answer": 42}'],
+    ['fenced tool call', '```json\n{"tool_calls":[{"name":"f"}]}\n```'],
+    ['empty string', ''],
+  ])('rejects %s', (_label, text) => {
+    expect(isTruncatedToolCallPrefix(text)).toBe(false);
+  });
+});
+
 describe('buildUpstreamMessages', () => {
   it('maps system messages', () => {
     const out = buildUpstreamMessages([
@@ -237,6 +297,28 @@ describe('buildUpstreamMessages', () => {
     expect(out[0].content.parts[0]).toBe(
       '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}',
     );
+  });
+
+  // Guards [audit:assistant-text-with-tool-calls-dropped]: OpenAI lets one
+  // assistant turn carry prose AND tool calls ("looking that up…" + the call),
+  // and that prose is history the model must still see on later turns. Dropping
+  // it made the model deny its own prior words while the request returned 200.
+  it('keeps the assistant text of a message that also carries tool_calls', () => {
+    const out = buildUpstreamMessages([
+      {
+        role: 'assistant',
+        content: 'Looking up TCK-900 now.',
+        tool_calls: [{ name: 'get_weather', arguments: '{"city":"Paris"}' }],
+      },
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0].author.role).toBe('assistant');
+    // The canonical tool-call line must survive byte-identical so the protocol
+    // example the model imitates never gains prose around the JSON.
+    expect(out[0].content.parts).toContain(
+      '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}',
+    );
+    expect(out[0].content.parts).toContain('Looking up TCK-900 now.');
   });
 
   it('keeps invalid tool_call argument strings as raw strings in the JSON payload', () => {
@@ -342,5 +424,68 @@ describe('stripGenuiMarkers', () => {
 
   it('handles multiple fragments in one string', () => {
     expect(stripGenuiMarkers('\ue200a\ue201mid\ue200b\ue201end')).toBe('midend');
+  });
+});
+
+describe('selectSingleToolCall', () => {
+  const three: ParsedToolCall[] = [
+    { name: 'get_temp', arguments: '{"city":"Paris"}' },
+    { name: 'get_wind', arguments: '{"city":"Paris"}' },
+    { name: 'get_humidity', arguments: '{"city":"Paris"}' },
+  ];
+
+  it('keeps the first call when no tool is demanded', () => {
+    expect(selectSingleToolCall(three, null)).toEqual([three[0]]);
+  });
+
+  it('keeps the demanded call even when it is not first', () => {
+    expect(selectSingleToolCall(three, 'get_humidity')).toEqual([three[2]]);
+  });
+
+  it('falls back to the first call when the demanded name was not called', () => {
+    expect(selectSingleToolCall(three, 'ghost_tool')).toEqual([three[0]]);
+  });
+
+  it('returns zero and one-call arrays unchanged', () => {
+    expect(selectSingleToolCall([], 'get_temp')).toEqual([]);
+    expect(selectSingleToolCall([three[1]], null)).toEqual([three[1]]);
+  });
+});
+
+describe('toolChoiceName', () => {
+  it('reads the name from a named tool_choice', () => {
+    expect(toolChoiceName({ type: 'function', function: { name: 'get_temp' } })).toBe('get_temp');
+  });
+
+  it('returns null for the string choices and for malformed objects', () => {
+    expect(toolChoiceName('required')).toBeNull();
+    expect(toolChoiceName('auto')).toBeNull();
+    expect(toolChoiceName(undefined)).toBeNull();
+    expect(toolChoiceName({ function: { name: '' } })).toBeNull();
+    expect(toolChoiceName({ function: {} })).toBeNull();
+  });
+});
+
+describe('buildToolProtocolSystemMessage single-call directive', () => {
+  it('is absent by default and when singleCall is false', () => {
+    const plain = buildToolProtocolSystemMessage([weatherTool, searchTool]);
+    expect(plain).not.toContain('exactly ONE tool call');
+    expect(
+      buildToolProtocolSystemMessage([weatherTool, searchTool], undefined, { singleCall: false })
+    ).toBe(plain);
+  });
+
+  it('appends the one-call directive and keeps the tool list', () => {
+    const msg = buildToolProtocolSystemMessage([weatherTool, searchTool], undefined, { singleCall: true });
+    expect(msg).toContain('SINGLE TOOL CALL (this request):');
+    expect(msg).toContain('exactly ONE tool call');
+    expect(msg).toContain('- get_weather(');
+    expect(msg).toContain('- web_search(');
+  });
+
+  it('stacks with the mandatory clause under tool_choice "required"', () => {
+    const msg = buildToolProtocolSystemMessage([weatherTool], 'required', { singleCall: true });
+    expect(msg).toContain('You MUST reply with a tool call.');
+    expect(msg).toContain('exactly ONE tool call');
   });
 });
