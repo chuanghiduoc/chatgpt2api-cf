@@ -7,8 +7,9 @@ import {
   toolsParamError,
   legacyFunctionsParamError,
   OBSERVABILITY_HEADERS,
+  openAIErrorBody,
 } from './index';
-import { SEARCH_SYSTEM_PROMPT } from './translate';
+import { NO_SEARCH_SYSTEM_PROMPT, SEARCH_SYSTEM_PROMPT } from './translate';
 import { clearCatalogCache } from './catalog';
 import { UpstreamClient, StatusError } from './client';
 import { DeviceManager } from './device';
@@ -384,7 +385,7 @@ describe('Hono Application (src/index.ts)', () => {
       // No labeled-transcript blob pasted into a single frame anymore.
       expect(JSON.stringify(dto.messages)).not.toContain('Assistant:');
 
-      // With search: false, only the caller's exact 4 native frames are sent.
+      // With search: false, the no-search policy frame precedes the caller's 4 native frames.
       const resOff = await postChat({
         model: 'auto',
         search: false,
@@ -399,11 +400,13 @@ describe('Hono Application (src/index.ts)', () => {
       const dtoOff = mockClient.prepareCalls[1].anonBody;
       expect(dtoOff.messages.map((m: any) => m.author.role)).toEqual([
         'system',
+        'system',
         'user',
         'assistant',
         'user',
       ]);
       expect(dtoOff.messages.map((m: any) => m.content.parts[0])).toEqual([
+        NO_SEARCH_SYSTEM_PROMPT,
         'You are concise.',
         'remember the codeword alpha1',
         'ok1',
@@ -411,7 +414,7 @@ describe('Hono Application (src/index.ts)', () => {
       ]);
     });
 
-    it('keeps the single-message wire shape: search policy + verbatim user frame (or verbatim only when search=false)', async () => {
+    it('keeps the single-message wire shape: search policy + verbatim user frame (or no-search policy when search=false)', async () => {
       const res = await postChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'Say hello' }],
@@ -431,9 +434,11 @@ describe('Hono Application (src/index.ts)', () => {
       });
       expect(resOff.status).toBe(200);
       const dtoOff = mockClient.prepareCalls[1].anonBody;
-      expect(dtoOff.messages).toHaveLength(1);
-      expect(dtoOff.messages[0].author.role).toBe('user');
-      expect(dtoOff.messages[0].content.parts[0]).toBe('Say hello');
+      expect(dtoOff.messages).toHaveLength(2);
+      expect(dtoOff.messages[0].author.role).toBe('system');
+      expect(dtoOff.messages[0].content.parts[0]).toBe(NO_SEARCH_SYSTEM_PROMPT);
+      expect(dtoOff.messages[1].author.role).toBe('user');
+      expect(dtoOff.messages[1].content.parts[0]).toBe('Say hello');
     });
 
     it('falls back to a single user frame when history has no user message', async () => {
@@ -1554,14 +1559,18 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(JSON.stringify(msgs)).not.toContain('TOOL CALL FORMAT');
     expect(JSON.stringify(msgs)).not.toContain('get_weather');
 
-    // With search: false as well, no system frame at all.
+    // With search: false, only the no-search policy frame is added (no tool protocol).
     const resOff = await testApp.request('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, search: false }),
     }, mockEnv);
     expect(resOff.status).toBe(200);
-    expect(client.conversationCalls[1].anonBody.messages[0].author.role).not.toBe('system');
+    const offMsgs = client.conversationCalls[1].anonBody.messages;
+    expect(offMsgs[0].author.role).toBe('system');
+    expect(offMsgs[0].content.parts[0]).toBe(NO_SEARCH_SYSTEM_PROMPT);
+    expect(JSON.stringify(offMsgs)).not.toContain('TOOL CALL FORMAT');
+    expect(JSON.stringify(offMsgs)).not.toContain('get_weather');
   });
 
   it('rejects an orphan role:"tool" message with 400 invalid_request_error', async () => {
@@ -4697,5 +4706,79 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
     expect(reqIds[1]).toBe(reqIds[2]);
     expect(reqIds[3]).not.toBe(reqIds[0]);
     expect(counts).toEqual(['1', '2', '3', '1']);
+  });
+});
+
+describe('OpenAI-compatible error mapping', () => {
+  it('maps upstream 413 message_length_exceeds_limit to 400 context_length_exceeded', () => {
+    const err = new StatusError(
+      'conversation',
+      413,
+      JSON.stringify({
+        detail: {
+          message: 'The message you submitted was too long, please edit it and resubmit.',
+          code: 'message_length_exceeds_limit',
+        },
+      })
+    );
+    const out = openAIErrorBody(err);
+    expect(out).toEqual({
+      status: 400,
+      error: {
+        message: 'The message you submitted was too long, please edit it and resubmit.',
+        type: 'invalid_request_error',
+        param: 'messages',
+        code: 'context_length_exceeded',
+      },
+    });
+  });
+
+  it('answers unknown routes with an OpenAI-shaped JSON 404', async () => {
+    const app = createApp();
+    const res = await app.request('/nope', { method: 'GET' }, { CHATGPT_KV: new MockKVNamespace() } as unknown as Env);
+    expect(res.status).toBe(404);
+    const data: any = await res.json();
+    expect(data.error).toEqual({
+      message: 'Invalid URL (GET /nope)',
+      type: 'invalid_request_error',
+      param: null,
+      code: null,
+    });
+  });
+
+  it('includes param/code on malformed JSON and auth errors', async () => {
+    const app = createApp();
+    const env = { CHATGPT_KV: new MockKVNamespace(), API_KEYS: 'secret' } as unknown as Env;
+    const badJson = await app.request(
+      '/v1/chat/completions',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' },
+      env
+    );
+    expect(badJson.status).toBe(401);
+    const authErr: any = await badJson.json();
+    expect(authErr.error).toEqual({
+      message: 'Incorrect API key provided',
+      type: 'invalid_request_error',
+      param: null,
+      code: 'invalid_api_key',
+    });
+
+    const authedBadJson = await app.request(
+      '/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret' },
+        body: '{',
+      },
+      env
+    );
+    expect(authedBadJson.status).toBe(400);
+    const jsonErr: any = await authedBadJson.json();
+    expect(jsonErr.error).toEqual({
+      message: 'Invalid JSON request body',
+      type: 'invalid_request_error',
+      param: null,
+      code: null,
+    });
   });
 });

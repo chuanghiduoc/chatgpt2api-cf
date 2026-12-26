@@ -8,7 +8,7 @@ import {
   shouldInjectSearchPrompt,
 } from './toolcall_wire';
 import type { WireToolCallRequest } from './toolcall_wire';
-import { buildAnonRequest, SEARCH_SYSTEM_PROMPT } from './translate';
+import { buildAnonRequest, NO_SEARCH_SYSTEM_PROMPT, SEARCH_SYSTEM_PROMPT } from './translate';
 import { TOOL_CALL_REPLY_FORMAT } from './toolcall';
 
 // buildAnonRequest is the network-facing boundary (it only builds the DTO, but
@@ -421,14 +421,17 @@ describe('search system prompt injection', () => {
     expect(dto.messages[1].content.parts[0]).toBe('Vitest 4 default pool?');
   });
 
-  it('omits SEARCH_SYSTEM_PROMPT when search=false', () => {
+  it('injects NO_SEARCH_SYSTEM_PROMPT and omits SEARCH_SYSTEM_PROMPT when search=false', () => {
     const req = baseReq({
       search: false,
       messages: [{ role: 'user', content: 'Vitest 4 default pool?' }],
     });
     const dto = buildAnonRequestBodyWithTools(req, { prompt: 'p' });
-    expect(dto.messages).toHaveLength(1);
-    expect(dto.messages[0].author.role).toBe('user');
+    expect(dto.messages).toHaveLength(2);
+    expect(dto.messages[0].author.role).toBe('system');
+    expect(dto.messages[0].content.parts[0]).toBe(NO_SEARCH_SYSTEM_PROMPT);
+    expect(dto.messages[1].author.role).toBe('user');
+    expect(dto.messages[1].content.parts[0]).toBe('Vitest 4 default pool?');
   });
 
   it('omits SEARCH_SYSTEM_PROMPT when tools are active even if search=true', () => {

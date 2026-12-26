@@ -343,7 +343,8 @@ async function checkToolResultAuthoritative(opts) {
   const usedWeb = res.headers.get('x-used-web-search');
   if (usedWeb === 'true') throw new Error('upstream ran web search on authoritative tool-result turn');
   const text = JSON.parse(res.text)?.choices?.[0]?.message?.content || '';
-  if (!text.includes('-17')) throw new Error(`tool result -17 not used: ${text.slice(0, 140)}`);
+  // Models may render a negative temperature with an ASCII hyphen or Unicode minus.
+  if (!/[-−]17/.test(text)) throw new Error(`tool result -17 not used: ${text.slice(0, 140)}`);
   return `used_web=${usedWeb}`;
 }
 

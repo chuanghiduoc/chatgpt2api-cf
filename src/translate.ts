@@ -103,6 +103,19 @@ export const SEARCH_SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
+ * Explicit no-search policy injected when the caller sets `search: false`.
+ * `forceUseSearch:false` alone is advisory upstream: the anonymous model can
+ * still invoke its own web tool on news/current-events prompts, so state the
+ * opt-out in the prompt as well.
+ */
+export const NO_SEARCH_SYSTEM_PROMPT = [
+  '[WEB SEARCH DISABLED]',
+  'The caller explicitly disabled web search for this request.',
+  'Do NOT call web search, web.run, or any browsing/search tool. Answer only from your existing knowledge and the conversation context.',
+  'If the answer depends on live or current data that you cannot verify without searching, say so plainly instead of searching.',
+].join('\n');
+
+/**
  * buildAnonRequest constructs the upstream conversation DTO payload.
  */
 export interface AnonRequestOptions {

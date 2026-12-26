@@ -713,7 +713,33 @@ export function openAIErrorBody(err: unknown): {
     // Strip internal debug prefixes like "chatgpt-anon conversation: HTTP 429: "
     message = message.replace(/^chatgpt-anon\s+\w+:\s*HTTP\s+\d+:\s*/i, '').trim() || err.message;
 
-    if (status === 429) {
+    // Upstream rejects an overlong prompt with HTTP 413 and a nested JSON body
+    // (`{"detail":{"message":"...","code":"message_length_exceeds_limit"}}`).
+    // OpenAI clients expect a 400 invalid_request_error with
+    // code "context_length_exceeded" and a plain message string, not a 413
+    // api_error carrying stringified JSON.
+    if (status === 413 || /message_length_exceeds_limit/.test(err.bodySniff || '')) {
+      let detailMessage = '';
+      const raw = err.bodySniff || '';
+      try {
+        const parsed = JSON.parse(raw);
+        const detail = parsed?.detail;
+        if (typeof detail?.message === 'string' && detail.message) {
+          detailMessage = detail.message;
+        } else if (typeof detail === 'string' && detail) {
+          detailMessage = detail;
+        } else if (typeof parsed?.message === 'string' && parsed.message) {
+          detailMessage = parsed.message;
+        }
+      } catch {
+        // bodySniff may already be stripped or non-JSON; fall back below.
+      }
+      status = 400;
+      type = 'invalid_request_error';
+      param = 'messages';
+      code = 'context_length_exceeded';
+      message = detailMessage || 'The message you submitted was too long, please edit it and resubmit.';
+    } else if (status === 429) {
       type = 'rate_limit_error';
       code = 'rate_limit_exceeded';
     } else if (status === 403) {
@@ -1366,6 +1392,7 @@ export function createApp(options?: AppOptions) {
           error: {
             message: 'Incorrect API key provided',
             type: 'invalid_request_error',
+            param: null,
             code: 'invalid_api_key',
           },
         },
@@ -1398,6 +1425,7 @@ export function createApp(options?: AppOptions) {
         error: {
           message: 'Incorrect API key provided',
           type: 'invalid_request_error',
+          param: null,
           code: 'invalid_api_key',
         },
       },
@@ -1415,6 +1443,21 @@ export function createApp(options?: AppOptions) {
     // re-narrows the Hono generics that `number` widens.
     return c.json({ error }, status as ContentfulStatusCode);
   });
+
+  // Unknown routes answer OpenAI-shaped JSON instead of Hono's plain-text 404.
+  app.notFound((c) =>
+    c.json(
+      {
+        error: {
+          message: `Invalid URL (${c.req.method} ${c.req.path})`,
+          type: 'invalid_request_error',
+          param: null,
+          code: null,
+        },
+      },
+      404
+    )
+  );
 
   // Root / Status endpoint
   app.get('/', async (c) => {
@@ -1485,6 +1528,8 @@ export function createApp(options?: AppOptions) {
           error: {
             message: 'Invalid JSON request body',
             type: 'invalid_request_error',
+            param: null,
+            code: null,
           },
         },
         400
@@ -1497,6 +1542,8 @@ export function createApp(options?: AppOptions) {
           error: {
             message: 'Missing or invalid "messages" array',
             type: 'invalid_request_error',
+            param: 'messages',
+            code: null,
           },
         },
         400

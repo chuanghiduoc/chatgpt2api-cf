@@ -18,7 +18,7 @@ import {
   tryParseTruncatedToolCall,
 } from './toolcall';
 import type { GenericMessage, SingleCallOptions, ToolDefinition, UpstreamMessage } from './toolcall';
-import { buildAnonRequest, SEARCH_SYSTEM_PROMPT } from './translate';
+import { buildAnonRequest, NO_SEARCH_SYSTEM_PROMPT, SEARCH_SYSTEM_PROMPT } from './translate';
 
 /** OpenAI chat-completions request extended with the tool-calling fields. */
 export interface WireToolCallRequest {
@@ -200,6 +200,17 @@ function searchPolicyFrame(): UpstreamMessage {
   };
 }
 
+/** Build the explicit no-search policy system message for search:false turns. */
+function noSearchPolicyFrame(): UpstreamMessage {
+  return {
+    author: { role: 'system' },
+    content: {
+      content_type: 'text',
+      parts: [NO_SEARCH_SYSTEM_PROMPT],
+    },
+  };
+}
+
 /**
  * Build the authoritative-tool-result system message for a turn that answers a
  * supplied `role:"tool"` result without declaring `tools` (the final synthesis
@@ -298,6 +309,8 @@ export function buildAnonRequestBodyWithTools(
     messages = [toolResultPolicyFrame(), ...messages];
   } else if (useSearchPrompt) {
     messages = [searchPolicyFrame(), ...messages];
+  } else if (req.search === false) {
+    messages = [noSearchPolicyFrame(), ...messages];
   }
 
   if (opts.messageContent && typeof opts.messageContent === 'object') {
