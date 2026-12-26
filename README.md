@@ -173,6 +173,20 @@ curl http://127.0.0.1:8787/healthz
 - GHCR packages are private by default. Either make the package public, or run `docker login ghcr.io` on the VPS.
 - Build locally instead: `docker build -t chatgpt2api-cf .`, or `pnpm run build:node && pnpm run start:node`.
 
+### 7. Android ADB account bench (optional)
+
+For reverse-engineering logged-in free-account capabilities, `scripts/adb-signup.mjs` automates the
+ChatGPT Android no-email signup flow on a rooted 1600x900 LDPlayer/emulator via ADB, then prints
+the created account and live free-plan limits:
+
+```bash
+node scripts/adb-signup.mjs --out account.json
+```
+
+The button is A/B-gated per fresh install; the script retries `pm clear` up to 4 times when the
+welcome screen only offers Google/login. Notes on logged-in endpoints, limits, image generation,
+file upload, voice and context caps are in [`docs/adb-logged-in-bench.md`](./docs/adb-logged-in-bench.md).
+
 ---
 
 ## ⚙️ Configuration
