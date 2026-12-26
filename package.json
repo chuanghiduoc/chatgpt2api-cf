@@ -7,14 +7,20 @@
     "cf-typegen": "wrangler types --env-interface CloudflareBindings",
     "test": "vitest run",
     "smoke": "node scripts/smoke.mjs",
-    "loop:gc": "node scripts/loop-gc.mjs"
+    "loop:gc": "node scripts/loop-gc.mjs",
+    "build:node": "tsc --noEmit -p tsconfig.node.json && esbuild src/server.ts --bundle --platform=node --format=cjs --target=node24 --outfile=dist/server.cjs",
+    "start:node": "node dist/server.cjs"
   },
   "dependencies": {
+    "@hono/node-server": "^2.1.4",
     "eventsource-parser": "^4.1.0",
-    "hono": "^4.13.5"
+    "hono": "^4.13.5",
+    "socks-proxy-agent": "^10.1.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260902.1",
+    "@types/node": "^24.19.2",
+    "esbuild": "0.28.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11",
     "wrangler": "^4.110.0"

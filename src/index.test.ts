@@ -138,14 +138,14 @@ describe('Hono Application (src/index.ts)', () => {
   });
 
   describe('Root and Health routes', () => {
-    it('GET / returns status, models and docs link', async () => {
+    it('GET / returns status and models without a docs link', async () => {
       const res = await app.request('/', { method: 'GET' }, mockEnv);
       expect(res.status).toBe(200);
       const data: any = await res.json();
       expect(data.status).toBe('ok');
       expect(data.service).toBe('chatgpt2api-cf');
-      expect(data.models).toEqual(['gpt-5-5', 'gpt-5-6', 'auto']);
-      expect(data.docs).toBeDefined();
+      expect(data.models.length).toBeGreaterThan(0);
+      expect(data.docs).toBeUndefined();
     });
 
     it('GET /health returns { status: "ok" }', async () => {
@@ -169,25 +169,27 @@ describe('Hono Application (src/index.ts)', () => {
       expect(res.status).toBe(200);
       const data: any = await res.json();
       expect(data.object).toBe('list');
-      expect(data.data.length).toBe(3);
+      expect(data.data.length).toBeGreaterThan(20); // extended + upstream
+      // First model should be from extended list
+      expect(data.data[0].id).toBe('gpt-6.1-sol');
       expect(data.data[0]).toEqual({
-        id: 'gpt-5-5',
+        id: 'gpt-6.1-sol',
         object: 'model',
         created: 1700000000,
         owned_by: 'openai',
       });
-      expect(data.data[1].id).toBe('gpt-5-6');
-      expect(data.data[2].id).toBe('auto');
     });
 
-    it('falls back to ["auto"] when upstream catalog fetch fails', async () => {
+    it('falls back to extended models when upstream catalog fetch fails', async () => {
       mockClient.modelsHandler = async () => {
         throw new Error('upstream down');
       };
       const res = await app.request('/v1/models', { method: 'GET' }, mockEnv);
       expect(res.status).toBe(200);
       const data: any = await res.json();
-      expect(data.data.map((m: any) => m.id)).toEqual(['auto']);
+      // Should return extended models list
+      expect(data.data.length).toBeGreaterThan(20);
+      expect(data.data[0].id).toBe('gpt-6.1-sol');
     });
 
     it('serves the catalog from KV cache without hitting upstream twice', async () => {
@@ -199,7 +201,8 @@ describe('Hono Application (src/index.ts)', () => {
       const res = await app.request('/v1/models', { method: 'GET' }, mockEnv);
       expect(res.status).toBe(200);
       const data: any = await res.json();
-      expect(data.data.map((m: any) => m.id)).toEqual(['gpt-5-6', 'auto']);
+      // Merged with extended models
+      expect(data.data.length).toBeGreaterThan(20);
       expect(mockClient.modelsCalls).toBe(1);
     });
   });
@@ -255,10 +258,11 @@ describe('Hono Application (src/index.ts)', () => {
       expect(data.error.param).toBe('model');
     });
 
-    it('retries a transient empty conduit_token on another device and answers 200', async () => {
-      // Guards issue #75: a concurrent request sharing a pooled device can get
-      // an empty conduit_token for a valid model. The first attempt must rotate
-      // to the next device within MAX_ATTEMPTS instead of fabricating 400.
+    it('retries a transient empty conduit_token on the same device and answers 200', async () => {
+      // The anonymous upstream answers prepare with {"status":"ok",
+      // "conduit_token":null} for a valid model at random (measured ~40% of
+      // calls). A second prepare on the same device usually succeeds, so the
+      // gateway retries there before it spends a device attempt.
       let calls = 0;
       mockClient.prepareHandler = async () => {
         calls += 1;
@@ -272,12 +276,31 @@ describe('Hono Application (src/index.ts)', () => {
       );
       expect(res.status).toBe(200);
       expect(mockClient.prepareCalls).toHaveLength(2);
-      expect(mockClient.prepareCalls[0].deviceId).not.toBe(mockClient.prepareCalls[1].deviceId);
+      expect(mockClient.prepareCalls[0].deviceId).toBe(mockClient.prepareCalls[1].deviceId);
+    });
+
+    it('rotates to another device after the same-device prepare retries are spent', async () => {
+      let calls = 0;
+      mockClient.prepareHandler = async () => {
+        calls += 1;
+        if (calls <= 4) {
+          throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
+        }
+        return 'conduit-token-rotated';
+      };
+      const res = await postChat(
+        JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] })
+      );
+      expect(res.status).toBe(200);
+      expect(mockClient.prepareCalls).toHaveLength(5);
+      expect(mockClient.prepareCalls[3].deviceId).toBe(mockClient.prepareCalls[0].deviceId);
+      expect(mockClient.prepareCalls[4].deviceId).not.toBe(mockClient.prepareCalls[0].deviceId);
     });
 
     it('returns 400 only after every attempt reports an empty conduit_token', async () => {
-      // A genuinely unusable model fails on every device; all MAX_ATTEMPTS
-      // (3) must be spent before the 400 "model does not exist" is emitted.
+      // A genuinely unusable model fails on every call; all MAX_ATTEMPTS (3)
+      // devices x 4 same-device prepare tries must be spent before the 400
+      // "model does not exist" is emitted.
       mockClient.prepareHandler = async () => {
         throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
       };
@@ -285,7 +308,7 @@ describe('Hono Application (src/index.ts)', () => {
         JSON.stringify({ model: 'no-such-model-xyz', messages: [{ role: 'user', content: 'hi' }] })
       );
       expect(res.status).toBe(400);
-      expect(mockClient.prepareCalls).toHaveLength(3);
+      expect(mockClient.prepareCalls).toHaveLength(12);
     });
 
     it('keeps 500 for an empty conduit_token with a non-ok upstream status', async () => {

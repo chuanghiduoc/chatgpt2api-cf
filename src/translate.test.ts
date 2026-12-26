@@ -143,8 +143,8 @@ describe('buildAnonRequest', () => {
     });
   });
 
-  it('falls back to auto for empty model', () => {
-    expect(buildAnonRequest('', 'hi').model).toBe('auto');
+  it('falls back to default model for empty model', () => {
+    expect(buildAnonRequest('', 'hi').model).toBe('gpt-6.1-sol');
   });
 
   it('defaults forceUseSearch to true and honors search=false', () => {
@@ -253,11 +253,11 @@ describe('buildUsageChunk', () => {
     expect(chunk.id).toBe('chatcmpl-stream');
     expect(chunk.object).toBe('chat.completion.chunk');
     expect(chunk.choices).toEqual([]);
-    expect(chunk.usage).toEqual({
-      prompt_tokens: 10,
-      completion_tokens: 20,
-      total_tokens: 30,
-    });
+    expect(chunk.usage?.prompt_tokens).toBe(10);
+    expect(chunk.usage?.completion_tokens).toBe(20);
+    expect(chunk.usage?.total_tokens).toBe(30);
+    expect(chunk.usage?.completion_tokens_details?.text_tokens).toBe(20);
+    expect(chunk.usage?.prompt_tokens_details?.text_tokens).toBe(10);
   });
 });
 
@@ -282,11 +282,11 @@ describe('buildOpenAICompletion', () => {
       content: 'Hello there!',
     });
     expect(resp.choices[0].finish_reason).toBe('stop');
-    expect(resp.usage).toEqual({
-      prompt_tokens: 10,
-      completion_tokens: 20,
-      total_tokens: 30,
-    });
+    expect(resp.usage.prompt_tokens).toBe(10);
+    expect(resp.usage.completion_tokens).toBe(20);
+    expect(resp.usage.total_tokens).toBe(30);
+    expect(resp.usage.completion_tokens_details?.text_tokens).toBe(20);
+    expect(resp.usage.prompt_tokens_details?.text_tokens).toBe(10);
   });
 });
 
@@ -324,9 +324,9 @@ describe('genID', () => {
 
 describe('wantsStreamUsage', () => {
   it('detects include_usage in request object or JSON', () => {
-    expect(wantsStreamUsage({ model: 'auto', messages: [], stream_options: { include_usage: true } })).toBe(true);
-    expect(wantsStreamUsage({ model: 'auto', messages: [], stream_options: { include_usage: false } })).toBe(false);
-    expect(wantsStreamUsage({ model: 'auto', messages: [] })).toBe(false);
+    expect(wantsStreamUsage({ model: 'gpt-6.1-sol', messages: [], stream_options: { include_usage: true } })).toBe(true);
+    expect(wantsStreamUsage({ model: 'gpt-6.1-sol', messages: [], stream_options: { include_usage: false } })).toBe(false);
+    expect(wantsStreamUsage({ model: 'gpt-6.1-sol', messages: [] })).toBe(false);
     expect(wantsStreamUsage(null)).toBe(false);
     expect(wantsStreamUsage(undefined)).toBe(false);
     expect(wantsStreamUsage('{"stream_options":{"include_usage":true}}')).toBe(true);
